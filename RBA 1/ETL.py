@@ -206,10 +206,31 @@ def get_best_pattern(identification, hid_list, df_hid,config):
     #component_string = parts[0].strip()
     #print(identification)
 
+    identification = str(identification).strip()
+    if identification.lower() in ("", "nan", "none", "null"):
+        return None
+
     match = df_hid[df_hid['hid'] == identification]  # Filter rows where 'hid' matches
     if not match.empty:
         return match['pattern_no'].values[0]  # Return the first matching 'Pattern No'
-    
+
+    if '/#' not in identification:
+        # e.g. 'FRAME RBAD-1253-67' -> 'RBAD-1253-67' (component word prefixed to the hid)
+        stripped = re.sub(r'^(?:' + '|'.join(map(re.escape, config['component_map'])) + r')\s+', '',
+                          identification, flags=re.IGNORECASE).strip()
+        match = df_hid[df_hid['hid'].astype(str).str.strip() == stripped]
+        if not match.empty:
+            return match['pattern_no'].values[0]
+
+        # hid convention is '<base>-<pattern_no>'; accept the trailing number only if that
+        # pattern_no exists and its hid contains the same base (e.g. 'RBAD-1253F-67')
+        m = re.match(r'^(.*)-(\d+)$', stripped)
+        if m:
+            base, pno = m.group(1), int(m.group(2))
+            cand = df_hid[pd.to_numeric(df_hid['pattern_no'], errors='coerce') == pno]
+            if not cand.empty and cand['hid'].astype(str).str.contains(base, regex=False).any():
+                return pno
+
     elif '/#' in identification:   
         component_string, id_string, extra_info,_ = split_identification(identification)
         component_suffixes = get_component_suffixes(component_string,config)
@@ -478,13 +499,16 @@ def process_data():
     )
     print(df_id)
 
+    #  Report rows with no matching pattern BEFORE dropping them (otherwise they vanish silently)
+    for index, row in df_id[df_id["componentId"].isna()].iterrows():
+        missing_patterns.add(
+            f"Error: componentId not found -> dropped {row['ProductionDate']} shift {row['Shift']} "
+            f"({row['TotalMouldMade']} moulds) | PatternIdentification: {row['PatternIdentification']!r}"
+        )
+
     #  Drop NaN before conversion
     df_id.dropna(subset=["componentId"], inplace=True)
     df_id["componentId"] = df_id["componentId"].astype(int)
-
-    for index, row in df_id.iterrows():
-        if pd.isna(row["componentId"]):
-            missing_patterns.add(f"Error: The pattern number is not found for identification: {row['PatternIdentification']}")
 
     #  Log missing pattern numbers
     for error in sorted(missing_patterns):
