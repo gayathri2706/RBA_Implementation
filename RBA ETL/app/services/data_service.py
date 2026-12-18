@@ -29,7 +29,8 @@ def get_smc_data(line_id, from_date, to_date):
     smc_data = qry.all()
     app.logger.info("total smc row: %d", len(smc_data))
     if smc_data is None or len(smc_data) == 0:
-        raise SandmanError("SMC data not found")
+        raise SandmanError("SMC data not found for foundry line {line_id} from {from_date} to {to_date}",
+                           {"line_id": line_id, "from_date": from_date, "to_date": to_date})
 
     smc_df = pd.DataFrame([obj.__dict__ for obj in smc_data])
     smc_df.drop(['_sa_instance_state'], axis=1, inplace=True)
@@ -37,19 +38,46 @@ def get_smc_data(line_id, from_date, to_date):
     return smc_df
 
 
+def get_shift_cutoff(config):
+    """Start time of shift A (07:00). B-shift clock times before this belong to the NEXT calendar day."""
+    return datetime.strptime(config["shift_time"]["A"][0], "%H:%M:%S").time()
+
+
+def to_real_datetime(day, clock_time, shift, cutoff):
+    """
+    Real calendar datetime of a foundry-dated record.
+    The foundry date (and the booking date) is the date the B shift STARTED, so a B-shift time
+    before 07:00 (00:00-07:00) happened on the next calendar day.
+    """
+    real = datetime.combine(day, clock_time)
+    if shift == 'B' and clock_time < cutoff:
+        real += timedelta(days=1)
+    return real
+
+
 def smc_data_processing_rba(smc_df, config):
-    # smc_df['date'] = smc_df['date'].astype(str)
-    # smc_df['datetime'] = pd.to_datetime(smc_df['date']) + pd.to_timedelta(smc_df['time'])
+    """
+    Adds 'datetime' (foundry-date based, used to merge with the additive data), 'actual_datetime'
+    (real calendar time) and 'batch_counter'. Returns the dataframe sorted in real time.
+    """
+    cutoff = get_shift_cutoff(config)
     smc_df['datetime'] = smc_df.apply(
         lambda row: datetime.combine(row['date'], row['time']),
         axis=1
     )
-    print(smc_df.dtypes)
+    smc_df['actual_datetime'] = smc_df.apply(
+        lambda row: to_real_datetime(row['date'], row['time'], row['shift'], cutoff),
+        axis=1
+    )
+    # The counter must follow real time. Counting in database order (or in foundry-date order, where the
+    # 00:00-07:00 rows of a B shift come before the 19:00-24:00 rows) restarts the count at midnight.
+    smc_df = smc_df.sort_values('actual_datetime', kind='mergesort').reset_index(drop=True)
     smc_df['batch_counter'] = smc_df.groupby(config['Batch_reset']).cumcount() + 1
     smc_df['datetime'] = pd.to_datetime(smc_df['datetime'], format='%Y-%m-%d %H:%M')
-    smc_df = smc_df.sort_values('datetime').reset_index(drop=True)
+    smc_df['actual_datetime'] = pd.to_datetime(smc_df['actual_datetime'])
     print(smc_df['datetime'].isnull().sum())
     print(smc_df.head(5))
+    return smc_df
 
 
 def read_customer(customer_id):
@@ -62,6 +90,14 @@ def get_foundry_line(line_id):
     foundry_line = qry.one()
     # print(dir(foundry_line))
     return foundry_line
+
+
+def get_scada_db_props(line, line_id):
+    """Read the plant (SCADA) database settings of a foundry line. Never log these, they hold a password."""
+    if not line.scada_db_properties_json:
+        raise SandmanError("No SCADA database settings (scada_db_properties_json) for foundry line {line_id}",
+                           {"line_id": line_id})
+    return json.loads(line.scada_db_properties_json)
 
 
 def get_consumption_bookings(line_id, from_date, to_date):
@@ -119,18 +155,25 @@ def get_config():
     return config
 
 
-def get_additive_raw_data(line_id, config, date, connection):
+def get_additive_raw_data(line_id, config, date, to_date, connection):
     start_time = date - timedelta(days=1)
-    end_time = date + timedelta(days=1)
-    #end_time = datetime.now()
+    # The additive table holds real time. The B shift of the last foundry day runs until 07:00 of the NEXT
+    # calendar day, so read up to that point (the old limit, midnight, cut off the 00:00-07:00 rows and the
+    # SMC rows of that period were matched to the last row before midnight).
+    end_time = datetime.combine(to_date + timedelta(days=1), get_shift_cutoff(config))
 
-    df_add = pd.read_sql("SELECT * FROM additive_data_v2 WHERE datetime BETWEEN %s AND %s",
+    df_add = pd.read_sql("SELECT * FROM additive_data_v2 WHERE datetime BETWEEN %s AND %s ORDER BY datetime",
         connection,
         params=[start_time, end_time]
     )
 
     #df_add = pd.read_sql("SELECT * FROM additive_data_v2 where datetime>=%s", connection, params=[date])
     df_add["datetime"] = pd.to_datetime(df_add["datetime"], errors="coerce")
+    # keep real-time order, the forward/back fill in clean_actual_columns depends on it
+    df_add = df_add.sort_values('datetime').reset_index(drop=True)
+    # real calendar time, kept for merging with the SMC rows (the foundry-date based 'datetime' below puts
+    # 00:00 right next to 23:59 of the day before and 07:00 right next to 06:59, which mixes shifts)
+    df_add['actual_datetime'] = df_add['datetime']
     app.logger.info(f'additive data: {df_add.shape}')
 
     df_add = date_adjust(df_add, "datetime", True, config)
@@ -152,7 +195,7 @@ def get_additive_raw_data(line_id, config, date, connection):
     df_add.rename(columns=column_renaming, inplace=True)
     print("Renamed columns:", df_add.columns.tolist())
     #df_add = df_add.sort_values('datetime')
-    df_add = df_add.sort_values('datetime').reset_index(drop=True)
+    df_add = df_add.sort_values('actual_datetime').reset_index(drop=True)
     print(df_add['datetime'].isnull().sum())
     print(df_add.head(5))
     return df_add
@@ -189,8 +232,13 @@ def run_rba_etl(line_id, from_date, to_date):
 
     try:
         line = get_foundry_line(line_id)
-        scada_db_props = json.loads(line.scada_db_properties_json)
-        print(scada_db_props)
+        if not line.scada_db_properties_json:
+            # This line has no plant database, so there is nothing to load
+            app.logger.warning(f"RBA additive ETL skipped, no plant database settings for foundry line {line_id}")
+            return {"status": 200, "message": "skipped: no plant database settings",
+                    "latest_timestamp": None, "additive_data": []}
+
+        scada_db_props = get_scada_db_props(line, line_id)
 
         # Database connection parameters
         # db_config = scada_db_props["dbName"]
@@ -245,6 +293,8 @@ def run_rba_etl(line_id, from_date, to_date):
         }
         df = df.rename(columns=column_mapping)
         df["time"] = df["time"].apply(lambda x: x.isoformat() if pd.notnull(x) else None)
+        # NaN is not valid JSON and the Java caller rejects the whole reply, so send null
+        df = df.astype(object).where(df.notna(), None)
 
         response["status"] = 200
         response["message"] = "success"
@@ -254,6 +304,8 @@ def run_rba_etl(line_id, from_date, to_date):
         app.logger.error(f"ETL failed: {e}")
         response["status"] = 500
         response["message"] = f"ETL failed:  {e}"
+        # The Java caller reads this list even when the ETL fails
+        response["additive_data"] = []
         traceback.print_exc()
     finally:
         if connection is not None:
@@ -268,11 +320,10 @@ def process_rba_additive_etl(line_id, from_date, to_date, connection):
     config = get_config()
 
     prev_date = to_date - timedelta(days=1)
-    df_add = get_additive_raw_data(line_id, config, from_date, connection)
+    df_add = get_additive_raw_data(line_id, config, from_date, to_date, connection)
     smc_df = get_smc_data(line_id, prev_date, to_date)
-    smc_data_processing_rba(smc_df, config)
-    #sorting issue fixes due to prev day data
-    smc_df = smc_df.sort_values('datetime').reset_index(drop=True)
+    smc_df = smc_data_processing_rba(smc_df, config)
+    # smc_df is already sorted by 'actual_datetime' (real time), which is the merge key below
     prod_data = get_consumption_bookings(line_id, prev_date, to_date)
 
     last_timestamp = get_last_processed_timestamp(connection)
@@ -282,10 +333,12 @@ def process_rba_additive_etl(line_id, from_date, to_date, connection):
         app.logger.info("First run or no timestamp found in logger.")
 
     # Merge the datasets using datetime as the key
+    # Match each SMC row with the nearest additive row in REAL time. The additive side's foundry-date
+    # 'datetime' is left out of the merge so the SMC 'datetime' column is not duplicated.
     matched_df = pd.merge_asof(
         smc_df,
-        df_add,
-        on='datetime',
+        df_add.drop(columns=['datetime']),
+        on='actual_datetime',
         direction='nearest',
     )
 
@@ -294,8 +347,13 @@ def process_rba_additive_etl(line_id, from_date, to_date, connection):
     # Process product data for component lookup
     print("Processing component data...")
     #prod_data['StartTime'] = pd.to_datetime(prod_data['date'] + pd.to_timedelta(prod_data['start_time']))
-    prod_data['StartTime'] = prod_data.apply(lambda row: datetime.combine(row['date'], row['start_time']), axis=1)
-    prod_data['EndTime'] = prod_data.apply(lambda row: datetime.combine(row['date'], row['end_time']), axis=1)
+    # Booking times are clock times of the booking's foundry date. A B-shift booking that runs past midnight
+    # (e.g. 21:49 -> 06:03) ends on the next calendar day, so convert to real time like the SMC rows.
+    cutoff = get_shift_cutoff(config)
+    prod_data['StartTime'] = prod_data.apply(
+        lambda row: to_real_datetime(row['date'], row['start_time'], row['shift'], cutoff), axis=1)
+    prod_data['EndTime'] = prod_data.apply(
+        lambda row: to_real_datetime(row['date'], row['end_time'], row['shift'], cutoff), axis=1)
     #prod_data['EndTime'] = pd.to_datetime(prod_data['date'] + pd.to_timedelta(prod_data['end_time']))
 
     '''
@@ -386,7 +444,7 @@ def process_rba_additive_etl(line_id, from_date, to_date, connection):
     # Apply the component lookup function
     print("Matching components to time ranges...")
     #matched_df['component_id'] = matched_df['datetime'].apply(get_component_id)
-    matched_df['component_id'] = matched_df['datetime'].apply(
+    matched_df['component_id'] = matched_df['actual_datetime'].apply(
         lambda dt: get_component_id(dt, prod_data, tolerance_minutes=30)
     )
     matched_df['mixer_name'] = config['Mixer Name']
@@ -741,8 +799,7 @@ def run_mcie_etl(line_id, from_date, to_date):
 
     try:
         line = get_foundry_line(line_id)
-        scada_db_props = json.loads(line.scada_db_properties_json)
-        print(scada_db_props)
+        scada_db_props = get_scada_db_props(line, line_id)
 
         # Database connection parameters
         # db_config = scada_db_props["dbName"]
@@ -803,6 +860,8 @@ def run_mcie_etl(line_id, from_date, to_date):
         app.logger.error(f"ETL failed: {e}")
         response["status"] = 500
         response["message"] = f"ETL failed:  {e}"
+        # The Java caller reads this list even when the ETL fails
+        response["additive_data"] = []
         traceback.print_exc()
     finally:
         if connection is not None:
